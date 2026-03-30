@@ -1,6 +1,9 @@
 package com.alonzo.citeval;
 
 import jakarta.persistence.*;
+import com.fasterxml.jackson.annotation.JsonManagedReference; // Required import
+import java.util.ArrayList;
+import java.util.List;
 
 @Entity
 @Table(name = "evaluations")
@@ -13,13 +16,8 @@ public class Evaluation {
     private String facultyEmail;
     private String section;
     private double rating;
-
-    // --- Student Info (Admin View Only) ---
-    // Pwedeng plaintext kung internal admin tool lang,
-    // pero mas okay kung encrypted din ito sa database.
     private String studentNumber;
 
-    // --- Diffie-Hellman Encryption Fields ---
     @Column(columnDefinition = "TEXT")
     private String ciphertext;
 
@@ -28,10 +26,12 @@ public class Evaluation {
 
     private String iv;
 
-    // =========================================
-    //         GETTERS AND SETTERS
-    // =========================================
+    // ✅ FIX: Added @JsonManagedReference to allow scores to be serialized
+    @OneToMany(mappedBy = "evaluation", cascade = CascadeType.ALL, orphanRemoval = true)
+    @JsonManagedReference
+    private List<EvaluationScore> scores = new ArrayList<>();
 
+    // --- Getters and Setters ---
     public Long getId() { return id; }
     public void setId(Long id) { this.id = id; }
 
@@ -44,7 +44,6 @@ public class Evaluation {
     public double getRating() { return rating; }
     public void setRating(double rating) { this.rating = rating; }
 
-    // Admin Access Logic: Pwede mong lagyan ng restriction sa Service Layer
     public String getStudentNumber() { return studentNumber; }
     public void setStudentNumber(String studentNumber) { this.studentNumber = studentNumber; }
 
@@ -56,4 +55,7 @@ public class Evaluation {
 
     public String getIv() { return iv; }
     public void setIv(String iv) { this.iv = iv; }
+
+    public List<EvaluationScore> getScores() { return scores; }
+    public void setScores(List<EvaluationScore> scores) { this.scores = scores; }
 }

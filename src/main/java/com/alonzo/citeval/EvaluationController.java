@@ -1,89 +1,111 @@
 package com.alonzo.citeval;
 
+import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.*;
-import org.springframework.beans.factory.annotation.Autowired;
-import java.security.PrivateKey;
+import org.springframework.web.server.ResponseStatusException;
+import org.springframework.transaction.annotation.Transactional;
+
 import java.util.List;
-import java.util.stream.Collectors;
+import java.util.ArrayList;
 
 @RestController
 @RequestMapping("/api/evaluations")
-@CrossOrigin(origins = "http://localhost:5173")
+@CrossOrigin(origins = "http://localhost:5173", allowedHeaders = "*")
 public class EvaluationController {
 
-    @Autowired
-    private EvaluationRepository repository;
+    private final EvaluationRepository repository;
+    private final AdminAuthService authService;
+    private final EvaluationService evaluationService;
 
-    // 1. Get all evaluations for Faculty (STUDENT NUMBER IS HIDDEN)
-    @GetMapping("/faculty/{email}")
-    public List<Evaluation> getEvaluationsForFaculty(@PathVariable String email) {
-        List<Evaluation> evals = repository.findByFacultyEmail(email);
+    // ✅ NEW: We need this to verify that the criteria IDs sent by React actually exist
+    private final CriterionRepository criterionRepository;
 
-        // Security Filter: Strip student numbers so faculty cannot see them
-        return evals.stream().map(eval -> {
-            eval.setStudentNumber(null);
-            return eval;
-        }).collect(Collectors.toList());
+    public EvaluationController(EvaluationRepository repository,
+                                AdminAuthService authService,
+                                EvaluationService evaluationService,
+                                CriterionRepository criterionRepository) {
+        this.repository = repository;
+        this.authService = authService;
+        this.evaluationService = evaluationService;
+        this.criterionRepository = criterionRepository;
     }
 
-    // 2. Admin Only Endpoint (SHOWS STUDENT NUMBER)
-    @GetMapping("/admin/all")
-    public List<Evaluation> getAllForAdmin() {
+    @PostMapping
+    @Transactional // ✅ NEW: Ensures that if saving a score fails, the whole evaluation rolls back safely
+    @ResponseStatus(HttpStatus.CREATED)
+    public Evaluation submit(@RequestBody EvaluationRequest req) {
+        Evaluation eval = new Evaluation();
+        eval.setStudentNumber(req.studentNumber());
+        eval.setFacultyEmail(req.facultyEmail());
+        eval.setSection(req.section());
+        eval.setRating(req.rating());
+        eval.setCiphertext(req.ciphertext());
+        eval.setStudentPublicKey(req.studentPublicKey());
+        eval.setIv(req.iv());
+
+        // ✅ NEW: Map the incoming objective scores to the Evaluation entity
+        if (req.scores() != null) {
+            for (ScoreRequest sr : req.scores()) {
+                // Find the actual criterion in the database
+                Criterion criterion = criterionRepository.findById(sr.criterionId())
+                        .orElseThrow(() -> new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid Criterion ID: " + sr.criterionId()));
+
+                // Create the score entity and link both parent entities
+                EvaluationScore scoreEntity = new EvaluationScore();
+                scoreEntity.setEvaluation(eval);
+                scoreEntity.setCriterion(criterion);
+                scoreEntity.setScore(sr.score());
+
+                // Add to the evaluation's list
+                eval.getScores().add(scoreEntity);
+            }
+        }
+
+        // Hibernate will cascade and save the Evaluation AND the EvaluationScores together
+        return repository.save(eval);
+    }
+
+    @GetMapping
+    public List<Evaluation> getAll(@RequestHeader(value = "Authorization", required = false) String auth) {
+        validate(auth);
         return repository.findAll();
     }
 
-    // 3. Manual Decryption for a specific ID
     @GetMapping("/{id}/decrypt")
-    public String decryptManual(@PathVariable Long id) {
+    public String decrypt(@PathVariable Long id, @RequestHeader(value = "Authorization", required = false) String auth) {
+        validate(auth);
+        Evaluation eval = repository.findById(id)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
+
         try {
-            Evaluation eval = repository.findById(id)
-                    .orElseThrow(() -> new RuntimeException("Evaluation not found"));
-
-            if (KeyController.serverPrivateKey == null) {
-                return "Error: Server keys lost. Re-perform handshake from frontend.";
-            }
-
-            // Uses the stored IV and Student Public Key to recreate the shared secret
-            return CryptoUtils.decrypt(
-                    eval.getCiphertext(),
-                    eval.getStudentPublicKey(),
-                    eval.getIv(),
-                    KeyController.serverPrivateKey
-            );
+            return evaluationService.decryptFeedback(eval.getCiphertext(), eval.getStudentPublicKey(), eval.getIv());
         } catch (Exception e) {
-            return "Decryption Error: " + e.getMessage();
+            throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "Decryption failed");
         }
     }
 
-    // 4. Receive new Evaluation from React
-    @PostMapping
-    public Evaluation createEvaluation(@RequestBody Evaluation eval) {
-        // 1. Validation: Prevent duplicate entries
-        if (repository.existsByStudentNumberAndFacultyEmail(eval.getStudentNumber(), eval.getFacultyEmail())) {
-            throw new RuntimeException("You have already evaluated this faculty!");
+    private void validate(String header) {
+        if (header == null || !header.startsWith("Bearer ")) {
+            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Unauthorized");
         }
-
-        try {
-            PrivateKey serverPrivKey = KeyController.serverPrivateKey;
-            if (serverPrivKey == null) {
-                throw new RuntimeException("Server keys not initialized. Perform handshake first!");
-            }
-
-            // Optional: Log feedback to console for debugging (Admin eyes only)
-            String decryptedComment = CryptoUtils.decrypt(
-                    eval.getCiphertext(),
-                    eval.getStudentPublicKey(),
-                    eval.getIv(),
-                    serverPrivKey
-            );
-            System.out.println("Feedback from " + eval.getStudentNumber() + ": " + decryptedComment);
-
-            // 2. Save the object (Including the studentNumber for Admin records)
-            return repository.save(eval);
-
-        } catch (Exception e) {
-            e.printStackTrace();
-            throw new RuntimeException("Error: " + e.getMessage());
+        String token = header.substring(7);
+        if (!authService.isValidSession(token)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Invalid Admin Key");
         }
     }
-} // Exactly one bracket here to close the class
+
+    // ✅ NEW: DTO for the individual scores inside the request array
+    public record ScoreRequest(Long criterionId, Integer score) {}
+
+    // ✅ UPDATED: The request now accepts a List of ScoreRequests
+    public record EvaluationRequest(
+            String studentNumber,
+            String facultyEmail,
+            String section,
+            double rating,
+            String ciphertext,
+            String studentPublicKey,
+            String iv,
+            List<ScoreRequest> scores // <--- This array was added
+    ) {}
+}
